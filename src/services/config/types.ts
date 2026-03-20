@@ -225,8 +225,8 @@ export interface LLMConfiguration {
     temperature?: number;
     maxTokens?: number;
     topP?: number;
-    /** Codex reasoning effort */
-    effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+    /** Reasoning effort (Codex: none–xhigh, Claude Opus: max) */
+    effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
     /** Codex reasoning summary detail */
     summary?: "auto" | "concise" | "detailed" | "none";
     /** Codex system personality */
@@ -301,7 +301,7 @@ export const StandardLLMConfigurationSchema = z
         temperature: z.number().optional(),
         maxTokens: z.number().optional(),
         topP: z.number().optional(),
-        effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh"]).optional(),
+        effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
         summary: z.enum(["auto", "concise", "detailed", "none"]).optional(),
         personality: z.enum(["none", "friendly", "pragmatic"]).optional(),
         approvalPolicy: z.enum(["untrusted", "on-failure", "on-request", "never"]).optional(),

@@ -25,7 +25,7 @@ import { extractErrorDetails } from "./ToolResultUtils";
  * These tools return results containing addressable event references that should be
  * tagged with 'a' tags on the tool use event.
  */
-const ADDRESSABLE_EVENT_TOOLS = ["report_write"];
+const ADDRESSABLE_EVENT_TOOLS = ["report_write", "checkpoint_save"];
 
 /**
  * Check if a tool publishes addressable events that need delayed publishing.
@@ -290,7 +290,7 @@ export class ToolExecutionTracker {
                     // Consume delegation event IDs from registry (registered in AgentPublisher.ask/delegate)
                     referencedEventIds = PendingDelegationsRegistry.consume(agentPubkey, conversationId);
                 } else if (isAddressableEventTool(execution.toolName)) {
-                    // Consume addressable event references from registry (registered in report_write tool)
+                    // Consume addressable event references from registry (registered by addressable-event tools)
                     referencedAddressableEvents = PendingDelegationsRegistry.consumeAddressable(agentPubkey, conversationId);
                 }
             }

@@ -28,10 +28,13 @@ import type { ConversationStore } from "@/conversations/ConversationStore";
 import { resolveToolCallEventIdMap } from "@/conversations/utils/resolve-tool-call-event-id-map";
 import { getSystemReminderContext } from "@/llm/system-reminder-context";
 import { getContextWindow } from "@/llm/utils/context-window-cache";
+import { AgentCheckpointService } from "@/services/checkpoints";
 import { config as configService } from "@/services/ConfigService";
 import { isOnlyToolMode, type NudgeToolPermissions } from "@/services/nudge";
+import { getProjectContext, isProjectContextInitialized } from "@/services/projects";
 import { isFullEventId, shortenEventId } from "@/types/event-ids";
 import type { AISdkTool } from "@/tools/types";
+import { logger } from "@/utils/logger";
 
 const DEFAULT_WORKING_TOKEN_BUDGET = 40000;
 const DEFAULT_WARNING_THRESHOLD_PERCENT = 70;
@@ -1300,7 +1303,24 @@ function buildTelemetryEventName(event: ContextManagementTelemetryEvent): string
     }
 }
 
-function createTelemetryCallback(): (event: ContextManagementTelemetryEvent) => void {
+export function shouldPersistCheckpointForStrategy(
+    event: Extract<ContextManagementTelemetryEvent, { type: "strategy-complete" }>
+): boolean {
+    const isScratchpadBoundary =
+        event.strategyName === "scratchpad"
+        && event.reason.startsWith("scratchpad-rendered");
+    const isSummaryBoundary =
+        event.outcome === "applied"
+        && ["summarization", "llm-summarization"].includes(event.strategyName);
+
+    return isScratchpadBoundary || isSummaryBoundary;
+}
+
+function createTelemetryCallback(options?: {
+    onStrategyComplete?: (
+        event: Extract<ContextManagementTelemetryEvent, { type: "strategy-complete" }>
+    ) => void;
+}): (event: ContextManagementTelemetryEvent) => void {
     const tracer = trace.getTracer("tenex");
     let runtimeSpan: Span | undefined;
 
@@ -1350,6 +1370,10 @@ function createTelemetryCallback(): (event: ContextManagementTelemetryEvent) => 
         if (span) {
             span.addEvent(eventName, attributes);
         }
+
+        if (event.type === "strategy-complete") {
+            options?.onStrategyComplete?.(event);
+        }
     };
 }
 
@@ -1382,6 +1406,9 @@ function createConversationContextManagementRuntime(options: {
     agent: AgentInstance;
     scratchpadAvailable: boolean;
 }): ContextManagementRuntime {
+    const runtimeProjectContext = isProjectContextInitialized()
+        ? getProjectContext()
+        : undefined;
     const settings = getContextManagementSettings();
     const requestEstimator = createDefaultPromptTokenEstimator();
     const managedContextEstimator = createManagedContextTokenEstimator(requestEstimator);
@@ -1474,7 +1501,45 @@ function createConversationContextManagementRuntime(options: {
 
     return createContextManagementRuntime({
         strategies,
-        telemetry: createTelemetryCallback(),
+        telemetry: createTelemetryCallback({
+            onStrategyComplete: (event) => {
+                if (!shouldPersistCheckpointForStrategy(event)) {
+                    return;
+                }
+
+                try {
+                    const projectContext = runtimeProjectContext ?? getProjectContext();
+                    const checkpointService = new AgentCheckpointService(
+                        projectContext.agentRegistry.getMetadataPath()
+                    );
+                    const scratchpadState = options.conversationStore.getContextManagementScratchpad(
+                        options.agent.pubkey
+                    );
+
+                    void checkpointService.saveCompactionCheckpoint({
+                        agent: options.agent,
+                        project: projectContext.project,
+                        conversationStore: options.conversationStore,
+                        scratchpadState,
+                        reason: event.strategyName,
+                    }).catch((error) => {
+                        logger.debug("[ContextManagement] Compaction checkpoint publish failed", {
+                            agentPubkey: options.agent.pubkey.substring(0, 12),
+                            conversationId: options.conversationId.substring(0, 12),
+                            strategy: event.strategyName,
+                            error: error instanceof Error ? error.message : String(error),
+                        });
+                    });
+                } catch (error) {
+                    logger.debug("[ContextManagement] Compaction checkpoint skipped", {
+                        agentPubkey: options.agent.pubkey.substring(0, 12),
+                        conversationId: options.conversationId.substring(0, 12),
+                        strategy: event.strategyName,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                }
+            },
+        }),
         estimator: requestEstimator,
         reminderSink: createSystemReminderSink(getSystemReminderContext()),
     });

@@ -23,6 +23,7 @@ Services hold state, integrate external infrastructure, and coordinate workflows
 - `scheduling/` — Cron-like scheduling
 - `status/` — Progress event broadcasting
 - `reports/` — Task reports
+- `checkpoints/` — Agent checkpoint cache + publish orchestration
 - `nudge/` — Stalled agent reminders
 - `prompt-compiler/` — Lesson + comment synthesis
 - `search/` — Unified search

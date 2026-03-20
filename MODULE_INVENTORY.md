@@ -33,7 +33,7 @@ This file is the canonical architecture reference for TENEX. Update it the momen
 - **Responsibility**: This is the single source of truth for conversation context; other modules must request data via these services rather than reading persistence files directly.
 
 ### Event Handling & Workflow Orchestration
-- **`src/events`**: Typed schemas, utils, and constants for every event TENEX produces or consumes (Nostr kinds, internal telemetry events). Treat as a contract; modifications require updates to this file.
+- **`src/events`**: Typed schemas, utils, and constants for every event TENEX produces or consumes (Nostr kinds, internal telemetry events). This now includes the replaceable `NDKAgentCheckpoint` head for cross-session resumption. Treat as a contract; modifications require updates to this file.
 - **`src/event-handler`**: Domain orchestrators triggered by incoming Nostr events. `reply` plus focused handlers (`project`, `agentDeletion`) decode events using `nostr/AgentEventDecoder`, resolve participants via `agents/` + `conversations/services`, then delegate routing/execution to `services/dispatch`.
 
 ### Nostr Integration (`src/nostr`)
@@ -80,6 +80,7 @@ Use this section to understand each service’s scope and dependencies:
 | `SystemPubkeyListService` | `src/services/trust-pubkeys/SystemPubkeyListService.ts` | Rebuilds `$TENEX_BASE_DIR/daemon/whitelist.txt` (one pubkey per line) with all known system pubkeys: whitelisted users, backend, stored agents, plus call-site additions. Used before kind:0 profile publishes to keep daemon whitelist current. |
 | `RAG*` services | `src/services/rag/` | Manage LanceDB collections, document ingestion, query APIs, subscriptions, and embedding integration (`EmbeddingProviderFactory`, `RagSubscriptionService`). Tools in `src/tools/implementations/rag_*` should call these. |
 | `ReportService` | `src/services/reports/` | Creates, lists, updates task reports; used by reporting tools. |
+| `AgentCheckpointService` | `src/services/checkpoints/` | Publishes, caches, sanitizes, and refreshes per-agent checkpoint heads (`kind:34130`) for bounded cross-session resumption. Used by `systemPromptBuilder`, `checkpoint_save`, and context-management compaction hooks. |
 | `SchedulerService` | `src/services/scheduling/` | Cron-like scheduling for follow-ups/nudges/tasks with persistence via `services/status`. |
 | `PromptCompilerService` | `src/services/prompt-compiler/` | Compiles agent lessons with user comments into Effective Agent Instructions (TIN-10). Takes Base Agent Instructions (from `agent.instructions` in Kind 4199 event) and synthesizes them with Lessons + NIP-22 comments to produce the final instructions the agent uses. Disk caching at `~/.tenex/agents/prompts/`. One instance per agent, registered during `ProjectRuntime.start()`. Handles subscription to kind 1111 comment events filtered by `#K: [4129]`. |
 | `InterventionService` | `src/services/intervention/InterventionService.ts` | Monitors agent work completions and triggers human-replica review if user doesn't respond within timeout. Uses lazy agent resolution (deferred until ProjectContext is available), serialized atomic state writes, and retry/backoff for failed publishes. State is project-scoped (`~/.tenex/intervention_state_<dTag>.json`, with legacy coordinate-path fallback on load). |

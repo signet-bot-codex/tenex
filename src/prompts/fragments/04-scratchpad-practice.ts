@@ -23,6 +23,8 @@ Update it whenever:
 Keep it current by rewriting it in place.
 Do not maintain a chronological log unless the sequence itself matters.
 
+When this working state should survive beyond the current run, persist a bounded resume checkpoint with \`checkpoint_save(...)\`.
+
 Prefer compact current state:
 - key/value entries for the current objective, thesis, findings, side effects, open questions, or next steps
 - freeform notes only when structure would get in the way

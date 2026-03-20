@@ -23,6 +23,7 @@ export const NDKKind = {
     DelegationMarker: 4203 as BaseNDKKind, // Delegation Marker - lifecycle tracking
     NudgeSkillWhitelist: 14202 as BaseNDKKind, // Nudge/Skill Whitelist - NIP-51-like list of e-tagged nudges/skills
     ProjectAgentSnapshot: 14199 as BaseNDKKind, // Owner-agent declaration (replaceable, p-tags agents)
+    AgentCheckpoint: 34130 as BaseNDKKind, // Agent checkpoint head - replaceable latest resumption state
 
     // Tenex custom kinds (2xxxx range)
     TenexBootProject: 24000 as BaseNDKKind, // Boot project via a-tag

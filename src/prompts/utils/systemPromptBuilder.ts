@@ -14,6 +14,7 @@ import { ReportService } from "@/services/reports";
 import { SchedulerService } from "@/services/scheduling";
 import { formatLessonsWithReminder } from "@/utils/lessonFormatter";
 import { RAGService } from "@/services/rag/RAGService";
+import { AgentCheckpointService } from "@/services/checkpoints";
 import { logger } from "@/utils/logger";
 import type { NDKProject } from "@nostr-dev-kit/ndk";
 import { createProjectDTag, type ProjectDTag } from "@/types/project-ids";
@@ -580,6 +581,17 @@ async function buildMainSystemPrompt(options: BuildSystemPromptOptions, parentSp
         projectCacheKey = project.id || `fallback-${project.pubkey?.substring(0, 16) || "unknown"}`;
     }
 
+    let latestCheckpoint = null;
+    try {
+        const checkpointService = new AgentCheckpointService(context.agentRegistry.getMetadataPath());
+        latestCheckpoint = await checkpointService.getLatestForPrompt(agent.pubkey, project);
+    } catch (error) {
+        logger.debug("Could not load latest agent checkpoint for prompt", {
+            agentPubkey: agent.pubkey.substring(0, 12),
+            error: error instanceof Error ? error.message : String(error),
+        });
+    }
+
     let t0 = performance.now();
     const promptCompiler = await getOrCreatePromptCompiler(
         projectCacheKey,
@@ -669,6 +681,12 @@ async function buildMainSystemPrompt(options: BuildSystemPromptOptions, parentSp
         currentConversationId: conversation.getId(),
         projectId: dTag,
     });
+
+    if (latestCheckpoint) {
+        systemPromptBuilder.add("agent-checkpoint", {
+            checkpoint: latestCheckpoint,
+        });
+    }
 
     // Add delegation chain if present (shows agent their position in multi-agent workflow)
     // The chain entries already have full conversation IDs stored - no need to pass currentConversationId

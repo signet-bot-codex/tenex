@@ -5,6 +5,7 @@ Typed NDK event classes for every event TENEX produces or consumes. Each file is
 ## Contents
 
 - `NDKAgentDefinition.ts` — Agent definition events (kind 4199)
+- `NDKAgentCheckpoint.ts` — Agent checkpoint head (kind 34130)
 - `NDKAgentLesson.ts` — Agent lesson events (kind 4129)
 - `NDKEventMetadata.ts` — Event metadata (kind 513)
 - `NDKMCPTool.ts` — MCP tool events

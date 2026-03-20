@@ -5,10 +5,13 @@ import { resetSystemReminders } from "@/agents/execution/system-reminders";
 import { ConversationStore } from "@/conversations/ConversationStore";
 import { getSystemReminderContext } from "@/llm/system-reminder-context";
 import * as contextWindowCache from "@/llm/utils/context-window-cache";
+import { projectContextStore } from "@/services/projects";
+import { AgentCheckpointService } from "@/services/checkpoints";
 import { config as configService } from "@/services/ConfigService";
 import {
     CONTEXT_MANAGEMENT_KEY,
     createExecutionContextManagement,
+    shouldPersistCheckpointForStrategy,
 } from "../context-management";
 
 describe("TENEX context management integration", () => {
@@ -165,6 +168,65 @@ describe("TENEX context management integration", () => {
                 }),
             ])
         );
+    });
+
+    test("treats scratchpad and summarization as checkpoint persistence boundaries", () => {
+        expect(shouldPersistCheckpointForStrategy({
+            type: "strategy-complete",
+            requestContext: {
+                conversationId: CONVERSATION_ID,
+                agentId: AGENT_PUBKEY,
+            },
+            strategyName: "scratchpad",
+            outcome: "skipped",
+            reason: "scratchpad-rendered",
+            estimatedTokensBefore: 10,
+            estimatedTokensAfter: 10,
+            removedToolExchangesDelta: 0,
+            removedToolExchangesTotal: 0,
+            pinnedToolCallIdsDelta: 0,
+            messageCountBefore: 1,
+            messageCountAfter: 1,
+            payloads: {},
+        })).toBe(true);
+
+        expect(shouldPersistCheckpointForStrategy({
+            type: "strategy-complete",
+            requestContext: {
+                conversationId: CONVERSATION_ID,
+                agentId: AGENT_PUBKEY,
+            },
+            strategyName: "summarization",
+            outcome: "applied",
+            reason: "state-changed",
+            estimatedTokensBefore: 100,
+            estimatedTokensAfter: 20,
+            removedToolExchangesDelta: 0,
+            removedToolExchangesTotal: 0,
+            pinnedToolCallIdsDelta: 0,
+            messageCountBefore: 6,
+            messageCountAfter: 3,
+            payloads: {},
+        })).toBe(true);
+
+        expect(shouldPersistCheckpointForStrategy({
+            type: "strategy-complete",
+            requestContext: {
+                conversationId: CONVERSATION_ID,
+                agentId: AGENT_PUBKEY,
+            },
+            strategyName: "tool-result-decay",
+            outcome: "applied",
+            reason: "state-changed",
+            estimatedTokensBefore: 100,
+            estimatedTokensAfter: 80,
+            removedToolExchangesDelta: 1,
+            removedToolExchangesTotal: 1,
+            pinnedToolCallIdsDelta: 0,
+            messageCountBefore: 6,
+            messageCountAfter: 6,
+            payloads: {},
+        })).toBe(false);
     });
 
     test("default stack decays stale tool results instead of dropping whole exchanges", async () => {

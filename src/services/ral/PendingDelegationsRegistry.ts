@@ -11,7 +11,7 @@
  *
  * Supports:
  * - Delegation event IDs (q-tags) - for ask/delegate tools
- * - Addressable events (a-tags) - for report_write tool
+ * - Addressable events (a-tags) - for tools like report_write and checkpoint_save
  *
  * Key: (agentPubkey, conversationId)
  */
@@ -60,8 +60,8 @@ class PendingDelegationsRegistryImpl {
 
     /**
      * Register an addressable event reference (for a-tags).
-     * Called by tools that create addressable events (e.g., report_write).
-     * Format: "30023:pubkey:d-tag"
+     * Called by tools that create addressable events (e.g., report_write, checkpoint_save).
+     * Format: "kind:pubkey:d-tag"
      */
     registerAddressable(agentPubkey: string, conversationId: string, addressableRef: string): void {
         const key = this.makeKey(agentPubkey, conversationId);

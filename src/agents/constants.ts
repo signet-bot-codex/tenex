@@ -14,6 +14,7 @@ export const CORE_AGENT_TOOLS: ToolName[] = [
     "report_read", // All agents should read reports
     "report_write", // All agents should be able to write reports
     "report_delete", // All agents should be able to delete reports
+    "checkpoint_save", // All agents should be able to save resumable project checkpoints
     // Todo tool for task tracking
     "todo_write", // All agents should be able to write/update todos
     // Conversation tools for project introspection

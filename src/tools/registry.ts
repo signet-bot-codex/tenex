@@ -34,6 +34,7 @@ import { createAskTool } from "./implementations/ask";
 import { createConversationGetTool } from "./implementations/conversation_get";
 import { createConversationListTool } from "./implementations/conversation_list";
 import { createConversationSearchTool } from "./implementations/conversation_search";
+import { createCheckpointSaveTool } from "./implementations/checkpoint_save";
 import { createDelegateTool } from "./implementations/delegate";
 import { createDelegateCrossProjectTool } from "./implementations/delegate_crossproject";
 import { createDelegateFollowupTool } from "./implementations/delegate_followup";
@@ -201,6 +202,9 @@ const toolFactories: Record<ToolName, ToolFactory> = {
 
     // Project tools
     project_list: createProjectListTool,
+
+    // Checkpoint tool
+    checkpoint_save: createCheckpointSaveTool,
 
     // Delegation tools
     delegate_crossproject: createDelegateCrossProjectTool,

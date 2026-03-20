@@ -54,6 +54,7 @@ The `services/` layer contains stateful business logic and domain services:
 - Scheduling
 - Delegation/RAL state tracking
 - MCP integration
+- Agent checkpoint continuity
 
 **Rule:** Services can import from `utils/`, `lib/`, `nostr/`, `llm/`, but not from `commands/`, `daemon/`, or `event-handler/`.
 
@@ -159,6 +160,7 @@ services/
 │   ├── ...
 │   └── index.ts
 ├── projects/
+├── checkpoints/
 ├── scheduling/
 ├── reports/
 ├── mcp/

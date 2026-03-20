@@ -774,7 +774,7 @@ describe("ToolExecutionTracker", () => {
         });
     });
 
-    describe("Addressable event tool delayed publishing (report_write)", () => {
+    describe("Addressable event tool delayed publishing", () => {
         it("should return null and not publish for report_write tool", async () => {
             const result = await tracker.trackExecution({
                 toolCallId: "report-write-call",
@@ -843,6 +843,48 @@ describe("ToolExecutionTracker", () => {
             // toolEventId should be updated
             const execution = tracker.getExecution("report-write-complete");
             expect(execution?.toolEventId).toBe("mock-event-id-123");
+        });
+
+        it("should publish with referencedAddressableEvents on completion for checkpoint_save", async () => {
+            await tracker.trackExecution({
+                toolCallId: "checkpoint-save-complete",
+                toolName: "checkpoint_save",
+                args: {
+                    pendingWork: ["Finish relay wiring"],
+                    openQuestions: ["Should prompt refresh block on relay fetch?"],
+                },
+                agentPublisher: mockAgentPublisher,
+                eventContext: mockEventContext,
+            });
+
+            PendingDelegationsRegistry.registerAddressable(
+                "agent-pubkey-123",
+                mockEventContext.conversationId,
+                "34130:agent-pubkey-123:31933:owner:test-project"
+            );
+
+            await tracker.completeExecution({
+                toolCallId: "checkpoint-save-complete",
+                result: {
+                    success: true,
+                    checkpointId: "checkpoint-event-1",
+                    referencedAddressableEvents: [
+                        "34130:agent-pubkey-123:31933:owner:test-project",
+                    ],
+                },
+                error: false,
+                agentPubkey: "agent-pubkey-123",
+            });
+
+            expect(mockAgentPublisher.toolUse).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    toolName: "checkpoint_save",
+                    referencedAddressableEvents: [
+                        "34130:agent-pubkey-123:31933:owner:test-project",
+                    ],
+                }),
+                mockEventContext
+            );
         });
 
         it("should handle missing referencedAddressableEvents gracefully", async () => {

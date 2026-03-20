@@ -44,6 +44,7 @@ export type ToolName =
     | "project_list"
     | "delegate_crossproject"
     | "report_write"
+    | "checkpoint_save"
     | "report_read"
     | "reports_list"
     | "report_delete"

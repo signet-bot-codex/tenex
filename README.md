@@ -2,6 +2,10 @@
 
 > **Collaborative AI development** - A revolutionary context-first development environment where AI agents collaborate autonomously to build software.
 
+This repository is the private Signet integration repo for fast TENEX iteration and Athena runtime testing.
+Upstream source: [tenex-chat/tenex](https://github.com/tenex-chat/tenex).
+Agent instructions: [AGENTS.md](./AGENTS.md) and [CLAUDE.md](./CLAUDE.md).
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Built on Nostr](https://img.shields.io/badge/Built%20on-Nostr-purple)](https://nostr.com)
 

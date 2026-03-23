@@ -15,6 +15,17 @@ export interface DaemonStatusData {
     startedAt: string;
     knownProjects: number;
     runtimes: RuntimeStatusEntry[];
+    subscription?: {
+        connectedRelays: number;
+        totalRelays: number;
+        trackedProjects: number;
+        trackedAgents: number;
+        trackedLessons: number;
+        lastDeliveredEventAt: string | null;
+        lastDeliveredEventId: string | null;
+        lastRebuildAt: string | null;
+        lastRebuildReason: string | null;
+    };
     updatedAt: string;
 }
 

@@ -16,14 +16,14 @@ export class SubscriptionFilterBuilder {
      * - Agent config updates (kind 24020) from whitelisted pubkeys
      * - Lesson comments (kind 1111, #K: 4129) from whitelisted pubkeys
      */
-    static buildStaticFilters(whitelistedPubkeys: Set<Hexpubkey>): NDKFilter[] {
+    static buildStaticFilters(whitelistedPubkeys: Set<Hexpubkey>, since?: number): NDKFilter[] {
         if (whitelistedPubkeys.size === 0) {
             return [];
         }
 
         const authors = Array.from(whitelistedPubkeys);
 
-        return [
+        const filters: NDKFilter[] = [
             // Project discovery + agent config updates + agent deletions
             {
                 kinds: [31933, NDKKind.TenexAgentConfigUpdate, NDKKind.TenexAgentDelete],
@@ -37,6 +37,14 @@ export class SubscriptionFilterBuilder {
                 authors,
             },
         ];
+
+        if (since !== undefined) {
+            for (const filter of filters) {
+                filter.since = since;
+            }
+        }
+
+        return filters;
     }
 
     /**
@@ -70,15 +78,21 @@ export class SubscriptionFilterBuilder {
      * @param knownProjects - Set of project A-tags (format: "31933:authorPubkey:dTag")
      * @returns NDKFilter for report events or null if no projects
      */
-    static buildReportFilter(knownProjects: Set<string>): NDKFilter | null {
+    static buildReportFilter(knownProjects: Set<string>, since?: number): NDKFilter | null {
         if (knownProjects.size === 0) {
             return null;
         }
 
-        return {
+        const filter: NDKFilter = {
             kinds: [30023],
             "#a": Array.from(knownProjects),
         };
+
+        if (since !== undefined) {
+            filter.since = since;
+        }
+
+        return filter;
     }
 
     /**
@@ -110,10 +124,16 @@ export class SubscriptionFilterBuilder {
      * @param definitionId - Agent definition event ID
      * @returns NDKFilter for this agent's lessons
      */
-    static buildLessonFilter(definitionId: string): NDKFilter {
-        return {
+    static buildLessonFilter(definitionId: string, since?: number): NDKFilter {
+        const filter: NDKFilter = {
             kinds: [NDKKind.AgentLesson],
             "#e": [definitionId],
         };
+
+        if (since !== undefined) {
+            filter.since = since;
+        }
+
+        return filter;
     }
 }

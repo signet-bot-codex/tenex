@@ -17,6 +17,8 @@ import { SubscriptionFilterBuilder } from "./filters/SubscriptionFilterBuilder";
  * 4. Per-agent lessons — one per agent definition ID (individually managed)
  */
 export class SubscriptionManager {
+    private static readonly RECENT_DELIVERED_EVENT_LIMIT = 256;
+
     private ndk: NDK;
     private eventHandler: (event: NDKEvent) => Promise<void>;
     private routingLogger: EventRoutingLogger;
@@ -42,6 +44,19 @@ export class SubscriptionManager {
 
     private onStaticEoseCallback?: () => void;
 
+    private trackedKnownProjects = new Set<string>();
+    private trackedAgentMentionPubkeys = new Set<Hexpubkey>();
+    private trackedLessonDefinitionIds = new Set<string>();
+
+    private lastDeliveredEventAt: Date | null = null;
+    private lastDeliveredEventCreatedAt: number | null = null;
+    private lastDeliveredEventId: string | null = null;
+    private deliveredEventIds = new Set<string>();
+    private deliveredEventQueue: string[] = [];
+
+    private lastRebuildAt: Date | null = null;
+    private lastRebuildReason: string | null = null;
+
     constructor(
         ndk: NDK,
         eventHandler: (event: NDKEvent) => Promise<void>,
@@ -65,17 +80,8 @@ export class SubscriptionManager {
             whitelistedPubkeys: Array.from(this.whitelistedPubkeys).map((p) => p.slice(0, 8)),
         });
 
-        const filters = SubscriptionFilterBuilder.buildStaticFilters(this.whitelistedPubkeys);
-        if (filters.length > 0) {
-            this.staticSubscription = this.createSub(filters, "static", this.onStaticEoseCallback);
-        }
-
-        await this.routingLogger.logSubscriptionFilters({
-            filters,
-            whitelistedAuthors: this.whitelistedPubkeys.size,
-            trackedProjects: 0,
-            trackedAgents: 0,
-        });
+        this.createStaticSubscription();
+        await this.logCurrentFilters();
     }
 
     /**
@@ -83,7 +89,7 @@ export class SubscriptionManager {
      * Uses `since` on restarts to prevent historical event re-delivery.
      */
     updateKnownProjects(projectIds: string[]): void {
-        const knownProjects = new Set(projectIds);
+        this.trackedKnownProjects = new Set(projectIds);
 
         // Stop existing project subscription
         if (this.projectSubscription) {
@@ -91,28 +97,16 @@ export class SubscriptionManager {
             this.projectSubscription = null;
         }
 
-        if (knownProjects.size === 0) {
+        if (this.trackedKnownProjects.size === 0) {
+            void this.logCurrentFilters();
             return;
         }
 
         const since = this.lastProjectSubCreatedAt ?? undefined;
         this.lastProjectSubCreatedAt = Math.floor(Date.now() / 1000);
 
-        const filters: NDKFilter[] = [];
-
-        const taggedFilter = SubscriptionFilterBuilder.buildProjectTaggedFilter(knownProjects, since);
-        if (taggedFilter) filters.push(taggedFilter);
-
-        const reportFilter = SubscriptionFilterBuilder.buildReportFilter(knownProjects);
-        if (reportFilter) filters.push(reportFilter);
-
-        if (filters.length > 0) {
-            this.projectSubscription = this.createSub(filters, "projects");
-            logger.debug("Project subscription updated", {
-                projects: knownProjects.size,
-                since,
-            });
-        }
+        this.createProjectSubscription(since);
+        void this.logCurrentFilters();
     }
 
     /**
@@ -138,27 +132,24 @@ export class SubscriptionManager {
 
         if (!pubkeys) return;
 
+        this.trackedAgentMentionPubkeys = new Set(pubkeys);
+
         // Stop existing agent mentions subscription
         if (this.agentMentionsSubscription) {
             this.agentMentionsSubscription.stop();
             this.agentMentionsSubscription = null;
         }
 
-        if (pubkeys.size === 0) {
+        if (this.trackedAgentMentionPubkeys.size === 0) {
+            void this.logCurrentFilters();
             return;
         }
 
         const since = this.lastAgentMentionsSubCreatedAt ?? undefined;
         this.lastAgentMentionsSubCreatedAt = Math.floor(Date.now() / 1000);
 
-        const filter = SubscriptionFilterBuilder.buildAgentMentionsFilter(pubkeys, since);
-        if (filter) {
-            this.agentMentionsSubscription = this.createSub([filter], "agent-mentions");
-            logger.debug("Agent mentions subscription updated", {
-                agents: pubkeys.size,
-                since,
-            });
-        }
+        this.createAgentMentionsSubscription(since);
+        void this.logCurrentFilters();
     }
 
     /**
@@ -169,6 +160,8 @@ export class SubscriptionManager {
         if (this.lessonSubscriptions.has(definitionId)) {
             return;
         }
+
+        this.trackedLessonDefinitionIds.add(definitionId);
 
         const filter = SubscriptionFilterBuilder.buildLessonFilter(definitionId);
         const sub = this.ndk.subscribe([filter], {
@@ -182,6 +175,7 @@ export class SubscriptionManager {
             definitionId: definitionId.substring(0, 12),
             totalLessonSubs: this.lessonSubscriptions.size,
         });
+        void this.logCurrentFilters();
     }
 
     /**
@@ -192,11 +186,66 @@ export class SubscriptionManager {
         if (sub) {
             sub.stop();
             this.lessonSubscriptions.delete(definitionId);
+            this.trackedLessonDefinitionIds.delete(definitionId);
             logger.debug("Lesson subscription removed", {
                 definitionId: definitionId.substring(0, 12),
                 totalLessonSubs: this.lessonSubscriptions.size,
             });
+            void this.logCurrentFilters();
         }
+    }
+
+    async rebuildSubscriptions(
+        reason: string,
+        replaySince: number | undefined = this.getReplaySince()
+    ): Promise<void> {
+        const rebuiltAt = Math.floor(Date.now() / 1000);
+
+        if (this.agentMentionsTimer) {
+            clearTimeout(this.agentMentionsTimer);
+            this.agentMentionsTimer = null;
+        }
+        if (this.pendingAgentMentionsPubkeys) {
+            this.trackedAgentMentionPubkeys = new Set(this.pendingAgentMentionsPubkeys);
+            this.pendingAgentMentionsPubkeys = null;
+        }
+
+        this.stopActiveSubscriptions();
+
+        this.createStaticSubscription(replaySince);
+        this.createProjectSubscription(replaySince);
+        this.createAgentMentionsSubscription(replaySince);
+
+        if (this.trackedKnownProjects.size > 0) {
+            this.lastProjectSubCreatedAt = rebuiltAt;
+        }
+
+        if (this.trackedAgentMentionPubkeys.size > 0) {
+            this.lastAgentMentionsSubCreatedAt = rebuiltAt;
+        }
+
+        for (const definitionId of this.trackedLessonDefinitionIds) {
+            const filter = SubscriptionFilterBuilder.buildLessonFilter(definitionId, replaySince);
+            const sub = this.ndk.subscribe([filter], {
+                closeOnEose: false,
+                groupable: true,
+                onEvent: (event: NDKEvent) => this.handleEvent(event),
+            });
+            this.lessonSubscriptions.set(definitionId, sub);
+        }
+
+        this.lastRebuildAt = new Date();
+        this.lastRebuildReason = reason;
+
+        logger.warn("Rebuilt daemon subscriptions", {
+            reason,
+            replaySince,
+            trackedProjects: this.trackedKnownProjects.size,
+            trackedAgents: this.trackedAgentMentionPubkeys.size,
+            trackedLessons: this.trackedLessonDefinitionIds.size,
+        });
+
+        await this.logCurrentFilters();
     }
 
     /**
@@ -213,26 +262,7 @@ export class SubscriptionManager {
             this.recentEventTimer = null;
         }
         this.recentEventIds.clear();
-
-        if (this.staticSubscription) {
-            this.staticSubscription.stop();
-            this.staticSubscription = null;
-        }
-
-        if (this.projectSubscription) {
-            this.projectSubscription.stop();
-            this.projectSubscription = null;
-        }
-
-        if (this.agentMentionsSubscription) {
-            this.agentMentionsSubscription.stop();
-            this.agentMentionsSubscription = null;
-        }
-
-        for (const [, sub] of this.lessonSubscriptions) {
-            sub.stop();
-        }
-        this.lessonSubscriptions.clear();
+        this.stopActiveSubscriptions();
 
         logger.debug("All subscriptions stopped");
     }
@@ -258,6 +288,41 @@ export class SubscriptionManager {
         };
     }
 
+    getHealth(): {
+        lastDeliveredEventAt: Date | null;
+        lastDeliveredEventCreatedAt: number | null;
+        lastDeliveredEventId: string | null;
+        lastRebuildAt: Date | null;
+        lastRebuildReason: string | null;
+        trackedProjects: number;
+        trackedAgents: number;
+        trackedLessons: number;
+    } {
+        return {
+            lastDeliveredEventAt: this.lastDeliveredEventAt,
+            lastDeliveredEventCreatedAt: this.lastDeliveredEventCreatedAt,
+            lastDeliveredEventId: this.lastDeliveredEventId,
+            lastRebuildAt: this.lastRebuildAt,
+            lastRebuildReason: this.lastRebuildReason,
+            trackedProjects: this.trackedKnownProjects.size,
+            trackedAgents: this.trackedAgentMentionPubkeys.size,
+            trackedLessons: this.trackedLessonDefinitionIds.size,
+        };
+    }
+
+    hasRecentlyDeliveredEvent(eventId: string): boolean {
+        return this.deliveredEventIds.has(eventId);
+    }
+
+    recordDeliveredEvent(event: Pick<NDKEvent, "id" | "created_at">): void {
+        this.lastDeliveredEventAt = new Date();
+        this.lastDeliveredEventCreatedAt = event.created_at ?? Math.floor(Date.now() / 1000);
+        this.lastDeliveredEventId = event.id ?? null;
+        if (event.id) {
+            this.rememberDeliveredEvent(event.id);
+        }
+    }
+
     /**
      * Create an NDK subscription with the shared event handler.
      */
@@ -281,6 +346,8 @@ export class SubscriptionManager {
      * both the project (#a) and agent-mentions (#p) filters.
      */
     private async handleEvent(event: NDKEvent): Promise<void> {
+        this.recordDeliveredEvent(event);
+
         if (this.recentEventIds.has(event.id)) return;
         this.recentEventIds.add(event.id);
         this.scheduleEventIdCleanup();
@@ -319,5 +386,127 @@ export class SubscriptionManager {
             this.recentEventIds.clear();
             this.recentEventTimer = null;
         }, 60_000);
+    }
+
+    private rememberDeliveredEvent(eventId: string): void {
+        if (this.deliveredEventIds.has(eventId)) {
+            return;
+        }
+
+        this.deliveredEventIds.add(eventId);
+        this.deliveredEventQueue.push(eventId);
+
+        if (this.deliveredEventQueue.length > SubscriptionManager.RECENT_DELIVERED_EVENT_LIMIT) {
+            const removed = this.deliveredEventQueue.shift();
+            if (removed) {
+                this.deliveredEventIds.delete(removed);
+            }
+        }
+    }
+
+    private stopActiveSubscriptions(): void {
+        if (this.staticSubscription) {
+            this.staticSubscription.stop();
+            this.staticSubscription = null;
+        }
+
+        if (this.projectSubscription) {
+            this.projectSubscription.stop();
+            this.projectSubscription = null;
+        }
+
+        if (this.agentMentionsSubscription) {
+            this.agentMentionsSubscription.stop();
+            this.agentMentionsSubscription = null;
+        }
+
+        for (const [, sub] of this.lessonSubscriptions) {
+            sub.stop();
+        }
+        this.lessonSubscriptions.clear();
+    }
+
+    private createStaticSubscription(since?: number): void {
+        const filters = SubscriptionFilterBuilder.buildStaticFilters(this.whitelistedPubkeys, since);
+        if (filters.length > 0) {
+            this.staticSubscription = this.createSub(filters, "static", this.onStaticEoseCallback);
+        }
+    }
+
+    private createProjectSubscription(since?: number): void {
+        if (this.trackedKnownProjects.size === 0) {
+            return;
+        }
+
+        const filters: NDKFilter[] = [];
+        const taggedFilter = SubscriptionFilterBuilder.buildProjectTaggedFilter(
+            this.trackedKnownProjects,
+            since
+        );
+        if (taggedFilter) filters.push(taggedFilter);
+
+        const reportFilter = SubscriptionFilterBuilder.buildReportFilter(this.trackedKnownProjects, since);
+        if (reportFilter) filters.push(reportFilter);
+
+        if (filters.length > 0) {
+            this.projectSubscription = this.createSub(filters, "projects");
+            logger.debug("Project subscription updated", {
+                projects: this.trackedKnownProjects.size,
+                since,
+            });
+        }
+    }
+
+    private createAgentMentionsSubscription(since?: number): void {
+        if (this.trackedAgentMentionPubkeys.size === 0) {
+            return;
+        }
+
+        const filter = SubscriptionFilterBuilder.buildAgentMentionsFilter(
+            this.trackedAgentMentionPubkeys,
+            since
+        );
+        if (filter) {
+            this.agentMentionsSubscription = this.createSub([filter], "agent-mentions");
+            logger.debug("Agent mentions subscription updated", {
+                agents: this.trackedAgentMentionPubkeys.size,
+                since,
+            });
+        }
+    }
+
+    private getReplaySince(overlapSeconds = 5): number | undefined {
+        if (this.lastDeliveredEventCreatedAt == null) {
+            return undefined;
+        }
+
+        return Math.max(0, this.lastDeliveredEventCreatedAt - overlapSeconds);
+    }
+
+    private async logCurrentFilters(): Promise<void> {
+        const filters: NDKFilter[] = [];
+        filters.push(...SubscriptionFilterBuilder.buildStaticFilters(this.whitelistedPubkeys));
+
+        const taggedFilter = SubscriptionFilterBuilder.buildProjectTaggedFilter(this.trackedKnownProjects);
+        if (taggedFilter) filters.push(taggedFilter);
+
+        const reportFilter = SubscriptionFilterBuilder.buildReportFilter(this.trackedKnownProjects);
+        if (reportFilter) filters.push(reportFilter);
+
+        const agentMentions = SubscriptionFilterBuilder.buildAgentMentionsFilter(
+            this.trackedAgentMentionPubkeys
+        );
+        if (agentMentions) filters.push(agentMentions);
+
+        for (const definitionId of this.trackedLessonDefinitionIds) {
+            filters.push(SubscriptionFilterBuilder.buildLessonFilter(definitionId));
+        }
+
+        await this.routingLogger.logSubscriptionFilters({
+            filters,
+            whitelistedAuthors: this.whitelistedPubkeys.size,
+            trackedProjects: this.trackedKnownProjects.size,
+            trackedAgents: this.trackedAgentMentionPubkeys.size,
+        });
     }
 }

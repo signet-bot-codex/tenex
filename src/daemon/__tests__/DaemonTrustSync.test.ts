@@ -195,3 +195,59 @@ describe("Daemon handleDynamicAgentAdded persists to storedAgentPubkeys", () => 
         expect(trustService.isTrustedSync("dynamic-pubkey").trusted).toBe(true);
     });
 });
+
+describe("Daemon readiness gating", () => {
+    let daemon: Daemon;
+    let internals: any;
+
+    beforeEach(() => {
+        daemon = new Daemon();
+        internals = daemon as any;
+    });
+
+    test("ready callback waits for startup replay to finish", async () => {
+        let readyCalls = 0;
+        let resolveReplay: (() => void) | null = null;
+
+        daemon.setReadyCallback(() => {
+            readyCalls++;
+        });
+
+        internals.fullyInitialized = true;
+        internals.startupReplaySince = 123;
+        internals.replayMissedEventsFromRoutingCursor = mock(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveReplay = resolve;
+                })
+        );
+
+        internals.onStaticEose();
+
+        expect(readyCalls).toBe(0);
+        expect(internals.startupReplayInFlight).toBe(true);
+
+        resolveReplay?.();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(readyCalls).toBe(1);
+        expect(internals.startupReplayInFlight).toBe(false);
+    });
+
+    test("ready callback fires immediately when no startup replay is needed", () => {
+        let readyCalls = 0;
+
+        daemon.setReadyCallback(() => {
+            readyCalls++;
+        });
+
+        internals.fullyInitialized = true;
+        internals.startupReplaySince = null;
+
+        internals.onStaticEose();
+
+        expect(readyCalls).toBe(1);
+        expect(internals.startupReplayInFlight).toBe(false);
+    });
+});

@@ -14,7 +14,7 @@ import { Lockfile } from "@/utils/lockfile";
 import { shouldTrustLesson } from "@/utils/lessonTrust";
 import { logger } from "@/utils/logger";
 import { createProjectDTag, type ProjectDTag } from "@/types/project-ids";
-import type { Hexpubkey, NDKEvent } from "@nostr-dev-kit/ndk";
+import type { Hexpubkey, NDKEvent, NDKFilter, NDKRelay } from "@nostr-dev-kit/ndk";
 import type NDK from "@nostr-dev-kit/ndk";
 import { NDKProject } from "@nostr-dev-kit/ndk";
 import { context as otelContext, trace, type Span } from "@opentelemetry/api";
@@ -42,6 +42,13 @@ import { AgentDefinitionMonitor } from "@/services/AgentDefinitionMonitor";
 import { APNsService } from "@/services/apns";
 import { getTrustPubkeyService } from "@/services/trust-pubkeys";
 const lessonTracer = trace.getTracer("tenex.lessons");
+
+const SUBSCRIPTION_WATCHDOG_INTERVAL_MS = 30_000;
+const SUBSCRIPTION_WATCHDOG_IDLE_GRACE_MS = 30_000;
+const SUBSCRIPTION_WATCHDOG_FETCH_TIMEOUT_MS = 4_000;
+const SUBSCRIPTION_RECOVERY_COOLDOWN_MS = 60_000;
+const SUBSCRIPTION_RECOVERY_REPLAY_OVERLAP_SECONDS = 5;
+const RELAY_RECOVERY_DEBOUNCE_MS = 2_000;
 
 /**
  * Main daemon that manages all projects in a single process.
@@ -107,6 +114,15 @@ export class Daemon {
     // Status file for `tenex daemon status`
     private statusFile: StatusFile | null = null;
     private statusInterval: NodeJS.Timeout | null = null;
+    private subscriptionWatchdogInterval: NodeJS.Timeout | null = null;
+    private subscriptionWatchdogInFlight = false;
+    private relayRecoveryTimer: NodeJS.Timeout | null = null;
+    private pendingRelayRecovery: { reason: string; forceReconnect: boolean } | null = null;
+    private relayConnectHandler: ((relay: NDKRelay) => void) | null = null;
+    private relayDisconnectHandler: ((relay: NDKRelay) => void) | null = null;
+    private startupReplaySince: number | null = null;
+    private startupReplayCompleted = false;
+    private startupReplayInFlight = false;
 
     constructor() {
         this.routingLogger = new EventRoutingLogger();
@@ -186,20 +202,60 @@ export class Daemon {
                 eventCount: s.eventCount,
             };
         });
+        const subscriptionHealth = this.subscriptionManager?.getHealth();
+        const relayStats = this.ndk?.pool?.stats();
         const startedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
         this.statusFile
-            .write({ pid: process.pid, startedAt, knownProjects: this.knownProjects.size, runtimes, updatedAt: new Date().toISOString() })
+            .write({
+                pid: process.pid,
+                startedAt,
+                knownProjects: this.knownProjects.size,
+                runtimes,
+                subscription: subscriptionHealth && relayStats
+                    ? {
+                        connectedRelays: relayStats.connected,
+                        totalRelays: relayStats.total,
+                        trackedProjects: subscriptionHealth.trackedProjects,
+                        trackedAgents: subscriptionHealth.trackedAgents,
+                        trackedLessons: subscriptionHealth.trackedLessons,
+                        lastDeliveredEventAt: subscriptionHealth.lastDeliveredEventAt?.toISOString() ?? null,
+                        lastDeliveredEventId: subscriptionHealth.lastDeliveredEventId,
+                        lastRebuildAt: subscriptionHealth.lastRebuildAt?.toISOString() ?? null,
+                        lastRebuildReason: subscriptionHealth.lastRebuildReason,
+                    }
+                    : undefined,
+                updatedAt: new Date().toISOString(),
+            })
             .catch((err) => logger.warn("Failed to write status file", { error: err instanceof Error ? err.message : String(err) }));
     }
 
     private onStaticEose(): void {
         this.staticEoseReceived = true;
+        if (!this.startupReplayCompleted && this.startupReplaySince !== null) {
+            this.startupReplayCompleted = true;
+            this.startupReplayInFlight = true;
+            void this.replayMissedEventsFromRoutingCursor()
+                .catch((error) => {
+                    logger.warn("Startup catch-up replay failed", {
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                })
+                .finally(() => {
+                    this.startupReplayInFlight = false;
+                    this.checkReady();
+                });
+        }
         this.checkReady();
     }
 
     private checkReady(): void {
         if (this.readyFired || !this.readyCallback) return;
-        if (this.fullyInitialized && this.staticEoseReceived && this.pendingAutoBootCount === 0) {
+        if (
+            this.fullyInitialized &&
+            this.staticEoseReceived &&
+            this.pendingAutoBootCount === 0 &&
+            !this.startupReplayInFlight
+        ) {
             this.readyFired = true;
             this.readyCallback();
         }
@@ -227,6 +283,7 @@ export class Daemon {
             // 3. Initialize routing logger
             logger.debug("Initializing routing logger");
             this.routingLogger.initialize(this.daemonDir);
+            await this.loadStartupReplayCursor();
 
             // 4. Load configuration
             logger.debug("Loading configuration");
@@ -250,6 +307,7 @@ export class Daemon {
             logger.debug("Initializing NDK (again)");
             await initNDK();
             this.ndk = getNDK();
+            this.bindRelayPoolLifecycle();
 
             // 6. Set backend signer on NDK for NIP-42 relay auth + publish profile
             logger.debug("Publishing backend profile");
@@ -305,6 +363,7 @@ export class Daemon {
             logger.debug("Starting subscription manager");
             await this.subscriptionManager.start();
             logger.debug("Subscription manager started");
+            this.startSubscriptionWatchdog();
 
             // 10. Start automatic conversation indexing job
             getConversationIndexingJob().start();
@@ -552,6 +611,297 @@ export class Daemon {
         await this.routeEventToProject(event, routingResult, span);
     }
 
+    private bindRelayPoolLifecycle(): void {
+        if (!this.ndk?.pool) {
+            return;
+        }
+
+        this.relayConnectHandler = (relay: NDKRelay) => {
+            logger.info("NDK relay connected", { relay: relay.url });
+            this.writeStatus();
+
+            if (this.staticEoseReceived) {
+                this.scheduleSubscriptionRecovery(`relay_connected:${relay.url}`, false);
+            }
+        };
+
+        this.relayDisconnectHandler = (relay: NDKRelay) => {
+            logger.warn("NDK relay disconnected", { relay: relay.url });
+            this.writeStatus();
+        };
+
+        this.ndk.pool.on("relay:connect", this.relayConnectHandler);
+        this.ndk.pool.on("relay:disconnect", this.relayDisconnectHandler);
+    }
+
+    private startSubscriptionWatchdog(): void {
+        if (this.subscriptionWatchdogInterval) {
+            clearInterval(this.subscriptionWatchdogInterval);
+        }
+
+        this.subscriptionWatchdogInterval = setInterval(() => {
+            void this.runSubscriptionWatchdog();
+        }, SUBSCRIPTION_WATCHDOG_INTERVAL_MS);
+        this.subscriptionWatchdogInterval.unref();
+    }
+
+    private async runSubscriptionWatchdog(): Promise<void> {
+        if (this.subscriptionWatchdogInFlight || !this.subscriptionManager || !this.ndk) {
+            return;
+        }
+
+        const relayStats = this.ndk.pool?.stats();
+        if (!relayStats || relayStats.connected === 0) {
+            return;
+        }
+
+        const health = this.subscriptionManager.getHealth();
+        if (health.trackedProjects === 0 && health.trackedAgents === 0) {
+            return;
+        }
+
+        if (!health.lastDeliveredEventAt) {
+            return;
+        }
+
+        const idleForMs = Date.now() - health.lastDeliveredEventAt.getTime();
+        if (idleForMs < SUBSCRIPTION_WATCHDOG_IDLE_GRACE_MS) {
+            return;
+        }
+
+        if (
+            health.lastRebuildAt &&
+            Date.now() - health.lastRebuildAt.getTime() < SUBSCRIPTION_RECOVERY_COOLDOWN_MS
+        ) {
+            return;
+        }
+
+        this.subscriptionWatchdogInFlight = true;
+        try {
+            const probe = await this.probeForUndeliveredEvents(health.lastDeliveredEventCreatedAt ?? undefined);
+
+            if (probe.reason === "none") {
+                return;
+            }
+
+            logger.warn("Subscription watchdog detected stale delivery stream", {
+                reason: probe.reason,
+                idleForMs,
+                relayStats,
+                eventId: probe.event?.id,
+            });
+
+            await this.recoverSubscriptions(
+                probe.reason === "probe_timeout"
+                    ? "watchdog:probe-timeout"
+                    : `watchdog:undelivered:${probe.event?.id?.slice(0, 12) ?? "unknown"}`,
+                probe.reason === "probe_timeout"
+            );
+        } finally {
+            this.subscriptionWatchdogInFlight = false;
+        }
+    }
+
+    private async probeForUndeliveredEvents(
+        sinceSeconds?: number
+    ): Promise<{ reason: "none" | "undelivered_event" | "probe_timeout"; event?: NDKEvent }> {
+        if (!this.ndk || !this.subscriptionManager) {
+            return { reason: "none" };
+        }
+
+        const filters: NDKFilter[] = [];
+        const projectAddresses = this.buildProjectAddressesForSubscription();
+        if (projectAddresses.length > 0) {
+            filters.push({
+                "#a": projectAddresses,
+                ...(sinceSeconds !== undefined ? { since: Math.max(0, sinceSeconds - SUBSCRIPTION_RECOVERY_REPLAY_OVERLAP_SECONDS) } : {}),
+                limit: 20,
+            });
+        }
+
+        const agentPubkeys = Array.from(this.agentPubkeyToProjects.keys());
+        if (agentPubkeys.length > 0) {
+            filters.push({
+                "#p": agentPubkeys,
+                ...(sinceSeconds !== undefined ? { since: Math.max(0, sinceSeconds - SUBSCRIPTION_RECOVERY_REPLAY_OVERLAP_SECONDS) } : {}),
+                limit: 20,
+            });
+        }
+
+        if (filters.length === 0) {
+            return { reason: "none" };
+        }
+
+        const fetchPromise = this.ndk.fetchEvents(filters);
+        let events: Set<NDKEvent>;
+        try {
+            events = await Promise.race([
+                fetchPromise,
+                new Promise<Set<NDKEvent>>((_, reject) =>
+                    setTimeout(() => reject(new Error("watchdog probe timeout")), SUBSCRIPTION_WATCHDOG_FETCH_TIMEOUT_MS)
+                ),
+            ]);
+        } catch {
+            return { reason: "probe_timeout" };
+        }
+
+        const unseen = Array.from(events)
+            .filter((event) => !!event.id)
+            .filter((event) => !this.subscriptionManager!.hasRecentlyDeliveredEvent(event.id))
+            .sort((left, right) => (right.created_at ?? 0) - (left.created_at ?? 0));
+
+        if (unseen.length === 0) {
+            return { reason: "none" };
+        }
+
+        return { reason: "undelivered_event", event: unseen[0] };
+    }
+
+    private async loadStartupReplayCursor(): Promise<void> {
+        const cursor = await this.routingLogger.getLatestRoutedEventCursor();
+        if (!cursor) {
+            this.startupReplaySince = null;
+            return;
+        }
+
+        const timestampMs = Date.parse(cursor.timestamp);
+        if (Number.isNaN(timestampMs)) {
+            logger.warn("Ignoring invalid routing cursor timestamp", { timestamp: cursor.timestamp });
+            this.startupReplaySince = null;
+            return;
+        }
+
+        this.startupReplaySince = Math.floor(timestampMs / 1000);
+        logger.info("Loaded routing cursor for startup catch-up", {
+            eventId: cursor.eventId.slice(0, 12),
+            replaySince: this.startupReplaySince,
+        });
+    }
+
+    private async replayMissedEventsFromRoutingCursor(): Promise<void> {
+        if (!this.ndk || !this.subscriptionManager || this.startupReplaySince === null) {
+            return;
+        }
+
+        const replaySince = Math.max(
+            0,
+            this.startupReplaySince - SUBSCRIPTION_RECOVERY_REPLAY_OVERLAP_SECONDS
+        );
+        const filters: NDKFilter[] = [];
+        const projectAddresses = this.buildProjectAddressesForSubscription();
+        if (projectAddresses.length > 0) {
+            filters.push({
+                "#a": projectAddresses,
+                since: replaySince,
+                limit: 200,
+            });
+        }
+
+        const agentPubkeys = Array.from(this.agentPubkeyToProjects.keys());
+        if (agentPubkeys.length > 0) {
+            filters.push({
+                "#p": agentPubkeys,
+                since: replaySince,
+                limit: 200,
+            });
+        }
+
+        if (filters.length === 0) {
+            return;
+        }
+
+        let events: Set<NDKEvent>;
+        try {
+            events = await this.ndk.fetchEvents(filters);
+        } catch (error) {
+            logger.warn("Startup catch-up probe failed", {
+                error: error instanceof Error ? error.message : String(error),
+            });
+            return;
+        }
+
+        const unseen = Array.from(events)
+            .filter((event) => !!event.id)
+            .filter((event) => !this.subscriptionManager!.hasRecentlyDeliveredEvent(event.id))
+            .sort((left, right) => (left.created_at ?? 0) - (right.created_at ?? 0));
+
+        if (unseen.length === 0) {
+            logger.info("Startup catch-up found no missed events", {
+                replaySince,
+                trackedProjects: projectAddresses.length,
+                trackedAgents: agentPubkeys.length,
+            });
+            return;
+        }
+
+        logger.warn("Startup catch-up replaying missed events", {
+            count: unseen.length,
+            replaySince,
+            firstEventId: unseen[0]?.id?.slice(0, 12),
+            lastEventId: unseen[unseen.length - 1]?.id?.slice(0, 12),
+        });
+
+        for (const event of unseen) {
+            this.subscriptionManager.recordDeliveredEvent(event);
+            await this.handleIncomingEvent(event);
+        }
+
+        this.writeStatus();
+    }
+
+    private scheduleSubscriptionRecovery(reason: string, forceReconnect: boolean): void {
+        this.pendingRelayRecovery = { reason, forceReconnect };
+
+        if (this.relayRecoveryTimer) {
+            clearTimeout(this.relayRecoveryTimer);
+        }
+
+        this.relayRecoveryTimer = setTimeout(() => {
+            this.relayRecoveryTimer = null;
+            const pending = this.pendingRelayRecovery;
+            this.pendingRelayRecovery = null;
+            if (!pending) {
+                return;
+            }
+            void this.recoverSubscriptions(pending.reason, pending.forceReconnect);
+        }, RELAY_RECOVERY_DEBOUNCE_MS);
+        this.relayRecoveryTimer.unref();
+    }
+
+    private async recoverSubscriptions(reason: string, forceReconnect: boolean): Promise<void> {
+        if (!this.subscriptionManager || !this.ndk) {
+            return;
+        }
+
+        const health = this.subscriptionManager.getHealth();
+        if (
+            health.lastRebuildAt &&
+            Date.now() - health.lastRebuildAt.getTime() < SUBSCRIPTION_RECOVERY_COOLDOWN_MS
+        ) {
+            return;
+        }
+
+        if (forceReconnect) {
+            for (const relay of this.ndk.pool?.connectedRelays() ?? []) {
+                relay.disconnect();
+                void relay.connect().catch((error) => {
+                    logger.warn("Failed to reconnect relay during subscription recovery", {
+                        relay: relay.url,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                });
+            }
+        }
+
+        await this.subscriptionManager.rebuildSubscriptions(
+            reason,
+            health.lastDeliveredEventCreatedAt !== null
+                ? Math.max(0, health.lastDeliveredEventCreatedAt - SUBSCRIPTION_RECOVERY_REPLAY_OVERLAP_SECONDS)
+                : undefined
+        );
+        this.writeStatus();
+    }
+
     /**
      * Route event to a specific project (business logic)
      */
@@ -612,12 +962,6 @@ export class Daemon {
         }
 
         // Log successful routing
-        if (!routingResult.matchedTags) {
-            throw new Error("Routing matchedTags not found");
-        }
-        if (!routingResult.method) {
-            throw new Error("Routing method not found");
-        }
         if (!routingResult.matchedTags) {
             throw new Error("Routing matchedTags not found");
         }
@@ -1952,6 +2296,25 @@ export class Daemon {
         if (this.subscriptionManager) {
             this.subscriptionManager.stop();
         }
+
+        if (this.relayRecoveryTimer) {
+            clearTimeout(this.relayRecoveryTimer);
+            this.relayRecoveryTimer = null;
+        }
+
+        if (this.subscriptionWatchdogInterval) {
+            clearInterval(this.subscriptionWatchdogInterval);
+            this.subscriptionWatchdogInterval = null;
+        }
+
+        if (this.ndk?.pool && this.relayConnectHandler) {
+            this.ndk.pool.off("relay:connect", this.relayConnectHandler);
+        }
+        if (this.ndk?.pool && this.relayDisconnectHandler) {
+            this.ndk.pool.off("relay:disconnect", this.relayDisconnectHandler);
+        }
+        this.relayConnectHandler = null;
+        this.relayDisconnectHandler = null;
 
         // Stop all active project runtimes
         if (this.runtimeLifecycle) {

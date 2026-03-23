@@ -1,3 +1,4 @@
+import { NDKKind } from "@/nostr/kinds";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import type { NDKEvent, NDKFilter } from "@nostr-dev-kit/ndk";
@@ -30,6 +31,14 @@ interface SubscriptionFilterLogEntry {
     trackedProjects: number;
     trackedAgents: number;
 }
+
+interface LatestRoutedEventCursor {
+    timestamp: string;
+    eventId: string;
+}
+
+const STATIC_BOOTSTRAP_KINDS = new Set([31933, 24020, 24030]);
+const LESSON_COMMENT_KIND_TAG = String(NDKKind.AgentLesson);
 
 /**
  * Logger for event routing decisions in the daemon.
@@ -201,5 +210,66 @@ export class EventRoutingLogger {
             console.error(`[EventRoutingLogger] Failed to read log ${filename}:`, error);
             return null;
         }
+    }
+
+    /**
+     * Find the most recent routed event written to the routing journal that
+     * would not be replayed by the daemon's static subscriptions on boot.
+     * Subscription filter updates and static bootstrap kinds are ignored.
+     */
+    async getLatestRoutedEventCursor(limit = 10): Promise<LatestRoutedEventCursor | null> {
+        if (!this.logDir) {
+            console.warn("[EventRoutingLogger] Not initialized. Cannot read latest cursor.");
+            return null;
+        }
+
+        try {
+            await this.ensureLogDirectory();
+            const files = await fs.readdir(this.logDir);
+            const jsonlFiles = files
+                .filter((f) => f.endsWith(".jsonl"))
+                .sort()
+                .reverse()
+                .slice(0, limit);
+
+            for (const filename of jsonlFiles) {
+                const content = await fs.readFile(this.getLogFilePath(filename), "utf-8");
+                const lines = content
+                    .split("\n")
+                    .filter((line) => line.trim())
+                    .reverse();
+
+                for (const line of lines) {
+                    const parsed = JSON.parse(line) as Partial<EventRoutingLogEntry>;
+                    if (
+                        typeof parsed.eventId === "string" &&
+                        typeof parsed.timestamp === "string" &&
+                        typeof parsed.kind === "number" &&
+                        !this.isStaticBootstrapCursorCandidate(parsed)
+                    ) {
+                        return { timestamp: parsed.timestamp, eventId: parsed.eventId };
+                    }
+                }
+            }
+
+            return null;
+        } catch (error) {
+            console.error("[EventRoutingLogger] Failed to read latest routed event cursor:", error);
+            return null;
+        }
+    }
+
+    private isStaticBootstrapCursorCandidate(entry: Partial<EventRoutingLogEntry>): boolean {
+        if (STATIC_BOOTSTRAP_KINDS.has(entry.kind ?? -1)) {
+            return true;
+        }
+
+        if (entry.kind !== NDKKind.Comment || !Array.isArray(entry.tags)) {
+            return false;
+        }
+
+        return entry.tags.some(
+            (tag): boolean => Array.isArray(tag) && tag[0] === "K" && tag[1] === LESSON_COMMENT_KIND_TAG
+        );
     }
 }

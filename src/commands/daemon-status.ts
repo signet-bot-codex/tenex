@@ -71,6 +71,21 @@ export const daemonStatusCommand = new Command("status")
         console.log(`   Known projects:  ${chalk.bold(String(status.knownProjects))}`);
         console.log(`   Active projects: ${chalk.bold(String(status.runtimes.length))}`);
 
+        if (status.subscription) {
+            const lastDeliveredAgo = status.subscription.lastDeliveredEventAt
+                ? formatDuration(Date.now() - new Date(status.subscription.lastDeliveredEventAt).getTime()) + " ago"
+                : "never";
+            const lastRecoveryAgo = status.subscription.lastRebuildAt
+                ? formatDuration(Date.now() - new Date(status.subscription.lastRebuildAt).getTime()) + " ago"
+                : "never";
+
+            console.log();
+            console.log(`   Relay health:   ${chalk.bold(`${status.subscription.connectedRelays}/${status.subscription.totalRelays} connected`)}`);
+            console.log(chalk.gray(`     tracked projects: ${status.subscription.trackedProjects}  tracked agents: ${status.subscription.trackedAgents}  tracked lessons: ${status.subscription.trackedLessons}`));
+            console.log(chalk.gray(`     last delivered event: ${lastDeliveredAgo}`));
+            console.log(chalk.gray(`     last subscription recovery: ${lastRecoveryAgo}${status.subscription.lastRebuildReason ? ` (${status.subscription.lastRebuildReason})` : ""}`));
+        }
+
         if (status.runtimes.length > 0) {
             console.log();
             for (const runtime of status.runtimes) {

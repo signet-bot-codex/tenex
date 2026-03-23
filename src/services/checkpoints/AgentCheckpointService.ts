@@ -1,4 +1,4 @@
-import { ensureDirectory, readJsonFile, writeJsonFile } from "@/lib/fs";
+import { ensureDirectory } from "@/lib/fs";
 import { AgentCheckpointContentSchema, NDKAgentCheckpoint } from "@/events/NDKAgentCheckpoint";
 import { getNDK, injectTraceContext } from "@/nostr";
 import { NDKKind } from "@/nostr/kinds";
@@ -14,6 +14,7 @@ import type {
 import { AGENT_CHECKPOINT_KIND, AGENT_CHECKPOINT_VERSION } from "./types";
 import type NDK from "@nostr-dev-kit/ndk";
 import type { NDKEvent, NDKProject } from "@nostr-dev-kit/ndk";
+import * as fs from "node:fs/promises";
 import { join } from "node:path";
 
 const MAX_COMPONENTS = 8;
@@ -26,6 +27,7 @@ const PATH_REDACTION = "[path redacted]";
 const SECRET_REDACTION = "[redacted]";
 const ELLIPSIS = "...";
 const REMOTE_FETCH_TIMEOUT_MS = 1500;
+const CORRUPT_CHECKPOINT_SUFFIX = ".corrupt";
 
 const SAFE_PATH_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/;
 const SECRET_PATTERNS = [
@@ -280,6 +282,8 @@ function newestEvent(events: Set<NDKEvent>): NDKEvent | null {
 }
 
 export class AgentCheckpointService {
+    private static checkpointLocks = new Map<string, Promise<void>>();
+
     constructor(
         private readonly metadataPath: string,
         private readonly ndk?: NDK
@@ -300,6 +304,35 @@ export class AgentCheckpointService {
     private getCheckpointPath(agentPubkey: string): string {
         const safePubkey = sanitizePathSegment(agentPubkey, "agent pubkey");
         return join(this.getCheckpointDir(), `${safePubkey}.json`);
+    }
+
+    private async withCheckpointLock<T>(
+        agentPubkey: string,
+        operation: () => Promise<T>
+    ): Promise<T> {
+        const lockKey = this.getCheckpointPath(agentPubkey);
+        const previous = AgentCheckpointService.checkpointLocks.get(lockKey) ?? Promise.resolve();
+
+        let release: (() => void) | undefined;
+        const current = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const next = previous
+            .catch(() => undefined)
+            .then(() => current);
+
+        AgentCheckpointService.checkpointLocks.set(lockKey, next);
+
+        await previous.catch(() => undefined);
+
+        try {
+            return await operation();
+        } finally {
+            release?.();
+            if (AgentCheckpointService.checkpointLocks.get(lockKey) === next) {
+                AgentCheckpointService.checkpointLocks.delete(lockKey);
+            }
+        }
     }
 
     private parseStoredCheckpoint(
@@ -330,14 +363,84 @@ export class AgentCheckpointService {
         }
     }
 
+    private async quarantineCorruptCheckpoint(agentPubkey: string, content: string): Promise<void> {
+        const checkpointPath = this.getCheckpointPath(agentPubkey);
+        const corruptPath = `${checkpointPath}${CORRUPT_CHECKPOINT_SUFFIX}.${Date.now()}`;
+
+        try {
+            await fs.rename(checkpointPath, corruptPath);
+            logger.warn("[AgentCheckpointService] Quarantined corrupt local checkpoint cache", {
+                agentPubkey: agentPubkey.substring(0, 12),
+                containsNullByte: content.includes("\u0000"),
+                corruptPath,
+            });
+        } catch (error) {
+            const err = error as NodeJS.ErrnoException;
+            if (err.code === "ENOENT") {
+                return;
+            }
+
+            logger.warn("[AgentCheckpointService] Failed to quarantine corrupt local checkpoint cache", {
+                agentPubkey: agentPubkey.substring(0, 12),
+                error: error instanceof Error ? error.message : String(error),
+            });
+        }
+    }
+
+    private async readLocalUnsafe(agentPubkey: string): Promise<StoredAgentCheckpoint | null> {
+        const checkpointPath = this.getCheckpointPath(agentPubkey);
+
+        let content: string;
+        try {
+            content = await fs.readFile(checkpointPath, "utf-8");
+        } catch (error) {
+            const err = error as NodeJS.ErrnoException;
+            if (err.code === "ENOENT") {
+                return null;
+            }
+            throw error;
+        }
+
+        try {
+            const checkpoint = JSON.parse(content) as StoredAgentCheckpoint;
+            return this.parseStoredCheckpoint(agentPubkey, checkpoint);
+        } catch (error) {
+            logger.warn("[AgentCheckpointService] Invalid local checkpoint cache", {
+                agentPubkey: agentPubkey.substring(0, 12),
+                containsNullByte: content.includes("\u0000"),
+                error: error instanceof Error ? error.message : String(error),
+            });
+            await this.quarantineCorruptCheckpoint(agentPubkey, content);
+            return null;
+        }
+    }
+
     async readLocal(agentPubkey: string): Promise<StoredAgentCheckpoint | null> {
-        const checkpoint = await readJsonFile<StoredAgentCheckpoint>(this.getCheckpointPath(agentPubkey));
-        return this.parseStoredCheckpoint(agentPubkey, checkpoint);
+        return await this.withCheckpointLock(agentPubkey, async () => await this.readLocalUnsafe(agentPubkey));
+    }
+
+    private async writeLocalUnsafe(agentPubkey: string, checkpoint: StoredAgentCheckpoint): Promise<void> {
+        await ensureDirectory(this.getCheckpointDir());
+        const checkpointPath = this.getCheckpointPath(agentPubkey);
+        const tempPath = `${checkpointPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+
+        try {
+            await fs.writeFile(tempPath, JSON.stringify(checkpoint, null, 2), "utf-8");
+            await fs.rename(tempPath, checkpointPath);
+        } catch (error) {
+            try {
+                await fs.unlink(tempPath);
+            } catch {
+                // Ignore temp cleanup failures.
+            }
+            throw error;
+        }
     }
 
     async writeLocal(agentPubkey: string, checkpoint: StoredAgentCheckpoint): Promise<void> {
-        await ensureDirectory(this.getCheckpointDir());
-        await writeJsonFile(this.getCheckpointPath(agentPubkey), checkpoint, { spaces: 2 });
+        await this.withCheckpointLock(agentPubkey, async () => {
+            await this.writeLocalUnsafe(agentPubkey, checkpoint);
+        });
     }
 
     private buildPayload(input: SaveAgentCheckpointInput): AgentCheckpointPayload {
@@ -451,21 +554,22 @@ export class AgentCheckpointService {
         agentPubkey: string,
         project: NDKProject
     ): Promise<StoredAgentCheckpoint | null> {
-        const [localRecord, remoteRecord] = await Promise.all([
-            this.readLocal(agentPubkey),
-            this.fetchLatestFromRelay(agentPubkey, project),
-        ]);
+        const remoteRecord = await this.fetchLatestFromRelay(agentPubkey, project);
 
-        if (!remoteRecord) {
+        return await this.withCheckpointLock(agentPubkey, async () => {
+            const localRecord = await this.readLocalUnsafe(agentPubkey);
+
+            if (!remoteRecord) {
+                return localRecord;
+            }
+
+            if (isRemoteRecordNewer(remoteRecord, localRecord)) {
+                await this.writeLocalUnsafe(agentPubkey, remoteRecord);
+                return remoteRecord;
+            }
+
             return localRecord;
-        }
-
-        if (isRemoteRecordNewer(remoteRecord, localRecord)) {
-            await this.writeLocal(agentPubkey, remoteRecord);
-            return remoteRecord;
-        }
-
-        return localRecord;
+        });
     }
 
     async getLatestForPrompt(
@@ -504,51 +608,53 @@ export class AgentCheckpointService {
         project: NDKProject,
         input: Omit<SaveAgentCheckpointInput, "agentPubkey" | "projectAddress">
     ): Promise<StoredAgentCheckpoint> {
-        const projectAddress = project.tagId();
-        const payload = this.buildPayload({
-            ...input,
-            agentPubkey: agent.pubkey,
-            projectAddress,
+        return await this.withCheckpointLock(agent.pubkey, async () => {
+            const projectAddress = project.tagId();
+            const payload = this.buildPayload({
+                ...input,
+                agentPubkey: agent.pubkey,
+                projectAddress,
+            });
+            const components = dedupeAndLimit(
+                (input.components ?? []).map((component) => sanitizeComponent(component)),
+                MAX_COMPONENTS
+            );
+
+            const existing = await this.readLocalUnsafe(agent.pubkey);
+            if (
+                existing
+                && typeof existing.publishedAt === "number"
+                && stablePayloadKey(existing.payload, existing.components ?? [])
+                    === stablePayloadKey(payload, components)
+            ) {
+                return existing;
+            }
+
+            const createdAt = Math.floor(Date.now() / 1000);
+            const event = this.buildEvent(project, payload, components, createdAt);
+
+            await agent.sign(event);
+
+            const localRecord: StoredAgentCheckpoint = {
+                schemaVersion: AGENT_CHECKPOINT_VERSION,
+                addressableRef: buildAddressableRef(agent.pubkey, projectAddress),
+                projectAddress,
+                eventId: event.id,
+                createdAt,
+                payload,
+                components: components.length > 0 ? components : undefined,
+            };
+
+            await this.writeLocalUnsafe(agent.pubkey, localRecord);
+            await this.publishEvent(event);
+            const publishedRecord: StoredAgentCheckpoint = {
+                ...localRecord,
+                publishedAt: createdAt,
+            };
+            await this.writeLocalUnsafe(agent.pubkey, publishedRecord);
+
+            return publishedRecord;
         });
-        const components = dedupeAndLimit(
-            (input.components ?? []).map((component) => sanitizeComponent(component)),
-            MAX_COMPONENTS
-        );
-
-        const existing = await this.readLocal(agent.pubkey);
-        if (
-            existing
-            && typeof existing.publishedAt === "number"
-            && stablePayloadKey(existing.payload, existing.components ?? [])
-                === stablePayloadKey(payload, components)
-        ) {
-            return existing;
-        }
-
-        const createdAt = Math.floor(Date.now() / 1000);
-        const event = this.buildEvent(project, payload, components, createdAt);
-
-        await agent.sign(event);
-
-        const localRecord: StoredAgentCheckpoint = {
-            schemaVersion: AGENT_CHECKPOINT_VERSION,
-            addressableRef: buildAddressableRef(agent.pubkey, projectAddress),
-            projectAddress,
-            eventId: event.id,
-            createdAt,
-            payload,
-            components: components.length > 0 ? components : undefined,
-        };
-
-        await this.writeLocal(agent.pubkey, localRecord);
-        await this.publishEvent(event);
-        const publishedRecord: StoredAgentCheckpoint = {
-            ...localRecord,
-            publishedAt: createdAt,
-        };
-        await this.writeLocal(agent.pubkey, publishedRecord);
-
-        return publishedRecord;
     }
 
     async saveCompactionCheckpoint(options: {

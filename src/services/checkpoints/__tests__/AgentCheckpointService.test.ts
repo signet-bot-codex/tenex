@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { rm } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { NDKAgentCheckpoint } from "@/events/NDKAgentCheckpoint";
 import type { StoredAgentCheckpoint } from "../types";
 
@@ -144,6 +145,84 @@ describe("AgentCheckpointService", () => {
 
         expect((await service.readLocal(AGENT_PUBKEY))?.payload.pendingWork).toEqual(["agent A work"]);
         expect((await service.readLocal("agent_pubkey_456"))?.payload.pendingWork).toEqual(["agent B work"]);
+    });
+
+    it("quarantines a corrupt local cache and recovers on the next save", async () => {
+        const service = new AgentCheckpointService(TEST_DIR, {
+            fetchEvents: mock(async () => new Set()),
+        } as any);
+        const checkpointDir = join(TEST_DIR, "checkpoints");
+        const checkpointPath = join(checkpointDir, `${AGENT_PUBKEY}.json`);
+
+        await mkdir(checkpointDir, { recursive: true });
+        await writeFile(
+            checkpointPath,
+            `{
+  "schemaVersion": 1,
+  "addressableRef": "34130:${AGENT_PUBKEY}:${PROJECT_ADDRESS}",
+  "projectAddress": "${PROJECT_ADDRESS}",
+  "eventId": "corrupt-event",
+  "createdAt": 123,
+  "payload": {
+    "pendingWork": ["stale"],
+    "openQuestions": [],
+    "resumeContext": "corrupt checkpoint"
+  },
+  "publishedAt": 123\u0000\u0000\u0000`
+        );
+
+        const saved = await service.saveCheckpoint(mockAgent, mockProject, {
+            pendingWork: ["Recovered save"],
+        });
+
+        expect(saved.publishedAt).toBeDefined();
+        expect((await service.readLocal(AGENT_PUBKEY))?.payload.pendingWork).toEqual(["Recovered save"]);
+
+        const raw = await readFile(checkpointPath);
+        expect(raw.indexOf(0)).toBe(-1);
+        expect(() => JSON.parse(raw.toString("utf-8"))).not.toThrow();
+
+        const checkpointFiles = await readdir(checkpointDir);
+        expect(
+            checkpointFiles.some((name) => name.startsWith(`${AGENT_PUBKEY}.json.corrupt.`))
+        ).toBe(true);
+    });
+
+    it("keeps the checkpoint cache parseable under concurrent saves", async () => {
+        publishSpy.mockRestore();
+        publishSpy = spyOn(NDKAgentCheckpoint.prototype, "publish").mockImplementation(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 1));
+            return new Set([{ url: "wss://relay.example" }] as any);
+        });
+
+        let eventCounter = 0;
+        const concurrentAgent = {
+            pubkey: AGENT_PUBKEY,
+            sign: mock(async (event: { id?: string }) => {
+                await new Promise((resolve) => setTimeout(resolve, 1));
+                eventCounter += 1;
+                event.id = `checkpoint-event-${eventCounter}`;
+            }),
+        } as any;
+
+        const service = new AgentCheckpointService(TEST_DIR, {
+            fetchEvents: mock(async () => new Set()),
+        } as any);
+        const checkpointPath = join(TEST_DIR, "checkpoints", `${AGENT_PUBKEY}.json`);
+
+        await Promise.all(Array.from({ length: 12 }, (_, index) =>
+            service.saveCheckpoint(concurrentAgent, mockProject, {
+                pendingWork: [`pending-${index}`],
+                openQuestions: [`question-${index}`],
+                resumeContext: `context-${index}`.padEnd(400 + index * 37, String(index % 10)),
+                components: [`component-${index}`],
+            })
+        ));
+
+        const raw = await readFile(checkpointPath);
+        expect(raw.indexOf(0)).toBe(-1);
+        expect(() => JSON.parse(raw.toString("utf-8"))).not.toThrow();
+        expect((await service.readLocal(AGENT_PUBKEY))?.publishedAt).toBeDefined();
     });
 
     it("rejects chain-of-thought markers in checkpoint content", async () => {

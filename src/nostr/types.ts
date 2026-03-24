@@ -226,6 +226,18 @@ export interface DelegateConfig {
 }
 
 /**
+ * Configuration for an in-thread reply to an existing conversation event.
+ */
+export interface ConversationReplyConfig {
+    /** The pubkey of the participant receiving the reply */
+    recipient: string;
+    /** The message content to send */
+    content: string;
+    /** The event ID being replied to within the current conversation */
+    replyToEventId: string;
+}
+
+/**
  * Configuration for ask events.
  * Uses the multi-question format (title + questions).
  */

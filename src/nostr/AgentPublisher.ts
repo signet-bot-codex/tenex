@@ -11,6 +11,7 @@ import type {
     AskConfig,
     CompletionIntent,
     ConversationIntent,
+    ConversationReplyConfig,
     DelegateConfig,
     DelegationMarkerIntent,
     ErrorIntent,
@@ -224,6 +225,31 @@ export class AgentPublisher {
         await this.safePublish(event, "conversation");
 
         return event;
+    }
+
+    /**
+     * Publish an in-thread reply to an existing conversation event.
+     * This keeps the reply inside the current conversation while explicitly
+     * targeting another participant via p-tag.
+     */
+    async conversationReply(config: ConversationReplyConfig, context: EventContext): Promise<string> {
+        const enhancedContext = this.consumeAndEnhanceContext(context);
+        const ndk = getNDK();
+        const event = new NDKEvent(ndk);
+        event.kind = NDKKind.Text;
+        event.content = config.content;
+
+        event.tags.push(["p", config.recipient]);
+        event.tags.push(["e", config.replyToEventId]);
+
+        this.encoder.addStandardTags(event, enhancedContext);
+        this.encoder.forwardBranchTag(event, enhancedContext);
+
+        injectTraceContext(event);
+        await this.agent.sign(event);
+        await this.safePublish(event, "conversation_reply");
+
+        return event.id;
     }
 
     /**

@@ -154,6 +154,33 @@ describe("EventContextService", () => {
             expect(result).not.toBe(USER_PUBKEY);
         });
 
+        it("should return undefined when current agent is not the terminal chain agent", async () => {
+            const conversationId = "conv-shared-thread-non-terminal";
+            const store = ConversationStore.getOrLoad(conversationId);
+            store.addMessage({
+                pubkey: CLAUDE_CODE_PUBKEY,
+                content: "Can you review this?",
+                messageType: "text",
+                timestamp: Math.floor(Date.now() / 1000),
+            });
+            store.updateMetadata({
+                delegationChain: [
+                    { pubkey: USER_PUBKEY, displayName: "Pablo", isUser: true },
+                    { pubkey: ARCHITECT_PUBKEY, displayName: "architect", isUser: false },
+                    { pubkey: EXEC_COORD_PUBKEY, displayName: "exec-coord", isUser: false },
+                    { pubkey: CLAUDE_CODE_PUBKEY, displayName: "claude-code", isUser: false },
+                ],
+            });
+            await store.save();
+
+            const result = resolveCompletionRecipient(
+                store,
+                CLAUDE_CODE_PUBKEY,
+                EXEC_COORD_PUBKEY
+            );
+            expect(result).toBeUndefined();
+        });
+
         it("should return undefined when origin user directly triggers (direct interaction)", async () => {
             // Direct interaction case: after delegation completes, user messages
             // agent directly. The origin user IS the triggering event pubkey.
@@ -186,7 +213,8 @@ describe("EventContextService", () => {
         function createMockToolContext(
             conversationStore: ConversationStore | undefined,
             triggeringEventPubkey: string,
-            conversationId: string
+            conversationId: string,
+            currentAgentPubkey = CLAUDE_CODE_PUBKEY
         ): ToolExecutionContext {
             const mockTriggeringEvent = {
                 pubkey: triggeringEventPubkey,
@@ -200,6 +228,7 @@ describe("EventContextService", () => {
                 ralNumber: 1,
                 agent: {
                     llmConfig: "test-model",
+                    pubkey: currentAgentPubkey,
                 } as any,
                 getConversation: conversationStore ? () => conversationStore : undefined,
             } as ToolExecutionContext;
@@ -256,6 +285,37 @@ describe("EventContextService", () => {
 
             expect(eventContext.completionRecipientPubkey).toBe(EXEC_COORD_PUBKEY);
             expect(eventContext.triggeringEvent.pubkey).toBe(EXEC_COORD_PUBKEY);
+        });
+
+        it("should not pre-resolve completion recipient for non-terminal shared-thread participants", async () => {
+            const conversationId = "conv-create-context-non-terminal";
+            const store = ConversationStore.getOrLoad(conversationId);
+            store.addMessage({
+                pubkey: CLAUDE_CODE_PUBKEY,
+                content: "Can you review this?",
+                messageType: "text",
+                timestamp: Math.floor(Date.now() / 1000),
+            });
+            store.updateMetadata({
+                delegationChain: [
+                    { pubkey: USER_PUBKEY, displayName: "Pablo", isUser: true },
+                    { pubkey: ARCHITECT_PUBKEY, displayName: "architect", isUser: false },
+                    { pubkey: EXEC_COORD_PUBKEY, displayName: "exec-coord", isUser: false },
+                    { pubkey: CLAUDE_CODE_PUBKEY, displayName: "claude-code", isUser: false },
+                ],
+            });
+            await store.save();
+
+            const toolContext = createMockToolContext(
+                store,
+                CLAUDE_CODE_PUBKEY,
+                conversationId,
+                EXEC_COORD_PUBKEY
+            );
+            const eventContext = createEventContext(toolContext);
+
+            expect(eventContext.completionRecipientPubkey).toBeUndefined();
+            expect(eventContext.triggeringEvent.pubkey).toBe(CLAUDE_CODE_PUBKEY);
         });
 
         it("should set completionRecipientPubkey to undefined when no delegation chain", async () => {

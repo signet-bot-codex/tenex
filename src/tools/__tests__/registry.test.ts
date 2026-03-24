@@ -13,6 +13,12 @@ describe("Tool Registry", () => {
             expect(tool?.description).toContain("Read a file");
         });
 
+        it("should return conversation_reply when exists", () => {
+            const tool = getTool("conversation_reply", mockContext);
+            expect(tool).toBeDefined();
+            expect(tool?.description).toContain("Reply to a specific existing message");
+        });
+
         it("should return undefined for non-existent tool", () => {
             // @ts-expect-error Testing invalid tool name
             const tool = getTool("non_existent_tool" as ToolName, mockContext);

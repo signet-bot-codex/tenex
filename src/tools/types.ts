@@ -27,6 +27,7 @@ export type ToolName =
     | "home_fs_grep"
     | "conversation_get"
     | "conversation_list"
+    | "conversation_reply"
     | "lesson_learn"
     | "lesson_get"
     | "lesson_delete"

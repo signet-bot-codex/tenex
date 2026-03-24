@@ -30,13 +30,16 @@ export interface CreateEventContextOptions {
  *
  * @param conversationStore - The conversation store (may be undefined in MCP context)
  * @param triggeringEventPubkey - The pubkey of the event that triggered this RAL (optional)
+ * @param currentAgentPubkey - The pubkey of the agent publishing the completion (optional)
  * @returns The immediate delegator's pubkey, or undefined when:
  *   - no delegation chain exists (or is too short)
+ *   - the current agent is not the terminal owner of the delegation chain
  *   - the triggering event pubkey matches the chain origin (direct-interaction case)
  */
 export function resolveCompletionRecipient(
     conversationStore: ConversationStore | undefined,
-    triggeringEventPubkey?: string
+    triggeringEventPubkey?: string,
+    currentAgentPubkey?: string
 ): string | undefined {
     if (!conversationStore) {
         return undefined;
@@ -48,7 +51,16 @@ export function resolveCompletionRecipient(
         // The delegation chain is ordered [origin, ..., delegator, current_agent]
         // We want the second-to-last entry (the immediate delegator)
         const immediateDelegator = delegationChain[delegationChain.length - 2];
+        const terminalAgent = delegationChain[delegationChain.length - 1];
         const origin = delegationChain[0];
+
+        // Shared-thread participant replies can wake an upstream or sibling agent inside
+        // a conversation whose delegation chain terminates at someone else. In that case,
+        // the chain no longer describes the current publisher's return path, so fall back
+        // to triggeringEvent.pubkey routing instead of self-routing to the stored delegator.
+        if (currentAgentPubkey && terminalAgent.pubkey !== currentAgentPubkey) {
+            return undefined;
+        }
 
         // If the chain origin directly triggered this RAL, the delegation is
         // already complete. Route back to them directly (return undefined so
@@ -94,7 +106,11 @@ export function createEventContext(
 
     // Resolve completion recipient from delegation chain (layer-3 operation)
     // This pre-resolves the pubkey so AgentEventEncoder (layer 2) doesn't need to import ConversationStore
-    const completionRecipientPubkey = resolveCompletionRecipient(conversation, context.triggeringEvent?.pubkey);
+    const completionRecipientPubkey = resolveCompletionRecipient(
+        conversation,
+        context.triggeringEvent?.pubkey,
+        context.agent.pubkey
+    );
 
     return {
         triggeringEvent: context.triggeringEvent,

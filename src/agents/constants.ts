@@ -20,6 +20,7 @@ export const CORE_AGENT_TOOLS: ToolName[] = [
     // Conversation tools for project introspection
     "conversation_get", // All agents should access conversation details
     "conversation_list", // All agents should list conversations
+    "conversation_reply", // All agents should be able to reply to existing participants in-thread
     // RAG tools for knowledge management
     "rag_search", // All agents should be able to search across reports, conversations, and lessons
     "rag_create_collection", // All agents should be able to create RAG collections

@@ -33,6 +33,7 @@ import { createAgentsWriteTool } from "./implementations/agents_write";
 import { createAskTool } from "./implementations/ask";
 import { createConversationGetTool } from "./implementations/conversation_get";
 import { createConversationListTool } from "./implementations/conversation_list";
+import { createConversationReplyTool } from "./implementations/conversation_reply";
 import { createConversationSearchTool } from "./implementations/conversation_search";
 import { createCheckpointSaveTool } from "./implementations/checkpoint_save";
 import { createDelegateTool } from "./implementations/delegate";
@@ -171,6 +172,7 @@ function getOrCreateHomeFsTools(context: ToolExecutionContext): ReturnType<typeo
 const CONVERSATION_REQUIRED_TOOLS: Set<ToolName> = new Set([
     "todo_write",
     "conversation_get", // Needs conversation for current-conversation optimization
+    "conversation_reply", // Needs current conversation messages and publisher routing
     "change_model", // Needs conversation to persist variant override
     "mcp_subscribe", // Needs conversation to bind subscription to it
 ]);
@@ -199,6 +201,7 @@ const toolFactories: Record<ToolName, ToolFactory> = {
     // Conversation tools
     conversation_get: createConversationGetTool,
     conversation_list: createConversationListTool,
+    conversation_reply: createConversationReplyTool,
 
     // Project tools
     project_list: createProjectListTool,
